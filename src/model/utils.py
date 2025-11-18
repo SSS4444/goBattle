@@ -127,8 +127,7 @@ def save_model_with_versioning(model: GoModel,
     # 从metadata获取会话ID（应该是纯时间戳）
     session_id = metadata.get('session_info', {}).get('session_id')
     if not session_id:
-        # 如果没有会话ID，生成新的时间戳
-        from datetime import datetime
+        # 如果没有会话ID，生成新的时间戳（使用文件顶部已导入的datetime）
         session_id = datetime.now().strftime('%Y%m%d_%H%M%S')
 
     session_dir = create_session_directory(models_dir, session_id)

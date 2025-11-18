@@ -97,7 +97,7 @@ class SelfPlayGenerator:
 
         # 使用模型预测
         with torch.no_grad():
-            state_tensor = self.device_manager.move_to_device(torch.FloatTensor(state).unsqueeze(0))[0]
+            state_tensor = self.device_manager.move_to_device(torch.FloatTensor(state).unsqueeze(0))
             policy_logits, _ = self.model(state_tensor)
             policy_probs = torch.softmax(policy_logits / temperature, dim=1).cpu().numpy()[0]
 
