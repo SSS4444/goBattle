@@ -92,7 +92,7 @@ def train_random_data(config: Config, resume_path: str = None):
     print(f"Training completed! Model saved to {final_model_path}")
 
 
-def train_random_data_versioned(config: Config, resume_path: str = None):
+def train_random_data_versioned(config: Config, resume_path: str = None, session_id: str = None):
     """使用随机数据进行版本化训练"""
     print("=== Versioned Random Data Training ===")
 
@@ -131,7 +131,7 @@ def train_random_data_versioned(config: Config, resume_path: str = None):
     # 创建训练器
     training_config = config.train_config.copy()
     training_config['training_mode'] = 'random'
-    trainer = Trainer(model, training_config)
+    trainer = Trainer(model, training_config, session_id)
 
     # 确保模型目录存在
     config.ensure_directories()
@@ -226,7 +226,7 @@ def train_selfplay(config: Config, resume_path: str = None):
     print(f"Self-play training completed! Model saved to {final_model_path}")
 
 
-def train_selfplay_versioned(config: Config, resume_path: str = None):
+def train_selfplay_versioned(config: Config, resume_path: str = None, session_id: str = None):
     """版本化自我对弈训练"""
     print("=== Versioned Self-play Training ===")
 
@@ -275,7 +275,7 @@ def train_selfplay_versioned(config: Config, resume_path: str = None):
         )
 
         # 创建训练器
-        trainer = Trainer(model, training_config)
+        trainer = Trainer(model, training_config, session_id)
 
         # 使用版本化训练
         epochs_per_iteration = config.train_config['num_epochs'] // 2
@@ -315,10 +315,12 @@ def main():
     parser.add_argument('--epochs', type=int, help='Number of training epochs')
     parser.add_argument('--batch-size', type=int, help='Batch size')
     parser.add_argument('--learning-rate', type=float, help='Learning rate')
-    parser.add_argument('--versioned', action='store_true',
-                        help='Use versioned model management (time-based folders, metadata)')
 
     args = parser.parse_args()
+
+    # 生成本次训练的唯一session_id
+    from datetime import datetime
+    session_id = datetime.now().strftime('%Y%m%d_%H%M%S')
 
     # 加载配置
     if args.config and os.path.exists(args.config):
@@ -357,65 +359,45 @@ def main():
     # 打印配置信息
     print(config)
     print(f"Training mode: {args.mode}")
-    if args.versioned:
-        print("🆕 Using versioned model management")
+    print("🆕 Using simplified versioned model management")
 
     # 根据模式进行训练
     try:
-        use_versioned = args.versioned
-
         if args.mode == 'random':
-            if use_versioned:
-                result = train_random_data_versioned(config, args.resume)
-                print(f"\n📁 Model directory: {os.path.dirname(result['save_result']['model_path'])}")
-                print(f"📄 Model file: {os.path.basename(result['save_result']['model_path'])}")
-                if result['onnx_path']:
-                    print(f"🔧 ONNX file: {os.path.basename(result['onnx_path'])}")
-            else:
-                train_random_data(config, args.resume)
+            result = train_random_data_versioned(config, args.resume, session_id)
+            print(f"\n📁 Model directory: {os.path.dirname(result['save_result']['model_path'])}")
+            print(f"📄 Model file: {os.path.basename(result['save_result']['model_path'])}")
+            if result['onnx_path']:
+                print(f"🔧 ONNX file: {os.path.basename(result['onnx_path'])}")
 
         elif args.mode == 'selfplay':
-            if use_versioned:
-                results = train_selfplay_versioned(config, args.resume)
-                print(f"\n📁 All models saved to: {config.paths['models_dir']}")
-                for i, result in enumerate(results):
-                    print(f"  Iteration {i+1}: {os.path.basename(result['save_result']['model_path'])}")
-            else:
-                train_selfplay(config, args.resume)
+            results = train_selfplay_versioned(config, args.resume, session_id)
+            print(f"\n📁 All models saved to: {config.paths['models_dir']}")
+            for i, result in enumerate(results):
+                print(f"  Iteration {i+1}: {os.path.basename(result['save_result']['model_path'])}")
 
         elif args.mode == 'mixed':
             # 先用随机数据预训练，再进行自我对弈训练
             print("=== Mixed Training Mode ===")
 
-            if use_versioned:
-                print("Phase 1: Random data pre-training (versioned)...")
-                random_result = train_random_data_versioned(config, args.resume)
+            print("Phase 1: Random data pre-training...")
+            random_result = train_random_data_versioned(config, args.resume, session_id)
 
-                print("\nPhase 2: Self-play fine-tuning (versioned)...")
-                # 使用随机训练的模型进行自我对弈训练
-                model_path = random_result['save_result']['model_path']
-                selfplay_results = train_selfplay_versioned(config, model_path)
+            print("\nPhase 2: Self-play fine-tuning...")
+            # 使用随机训练的模型进行自我对弈训练
+            model_path = random_result['save_result']['model_path']
+            selfplay_results = train_selfplay_versioned(config, model_path, session_id)
 
-                print(f"\n🎉 Mixed training completed!")
-                print(f"📁 Base random model: {os.path.basename(random_result['save_result']['model_path'])}")
-                for i, result in enumerate(selfplay_results):
-                    print(f"📁 Self-play iteration {i+1}: {os.path.basename(result['save_result']['model_path'])}")
-            else:
-                print("Phase 1: Random data pre-training...")
-                train_random_data(config, args.resume)
+            print(f"\n🎉 Mixed training completed!")
+            print(f"📁 Base random model: {os.path.basename(random_result['save_result']['model_path'])}")
+            for i, result in enumerate(selfplay_results):
+                print(f"📁 Self-play iteration {i+1}: {os.path.basename(result['save_result']['model_path'])}")
 
-                print("\nPhase 2: Self-play fine-tuning...")
-                # 使用随机训练的模型进行自我对弈训练
-                model_path = config.get_model_path('go_model_random.pth')
-                train_selfplay(config, model_path)
-
-        if use_versioned:
-            print(f"\n💡 Versioned training benefits:")
-            print(f"  ✅ No model overwriting - each training session gets unique timestamp folder")
-            print(f"  📊 Detailed metadata saved - training config, performance metrics, timestamps")
-            print(f"  🔄 Automatic version tracking - loss/accuracy included in filenames")
-            print(f"  🔗 Latest symlinks created - easy access to newest models")
-            print(f"  📁 Organized structure - checkpoints, final models, ONNX exports separated")
+        print(f"\n💡 Training benefits:")
+        print(f"  ✅ No model overwriting - each training session gets unique timestamp folder")
+        print(f"  📊 Detailed metadata saved - training config, performance metrics, timestamps")
+        print(f"  🔄 Simple file naming - training mode and loss included in filenames")
+        print(f"  📁 Organized structure - checkpoints, final models, ONNX exports separated")
 
     except KeyboardInterrupt:
         print("\nTraining interrupted by user")

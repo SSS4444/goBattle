@@ -8,7 +8,6 @@
   - 随机数据训练：快速初始训练
   - 自我对弈训练：通过自我对弈提升性能
   - 混合训练：预训练+微调的最佳实践
-  - **🆕 版本化训练：时间戳目录管理，智能文件命名**
 
 - **⚔️ 智能对弈平台**
   - AI模型对战：两个ONNX模型自动对弈
@@ -75,22 +74,7 @@ goBattle/
 │   ├── test_training.py   # 训练系统测试
 │   ├── test_inference.py  # 推理系统测试
 │   ├── test_gui.py        # GUI测试
-│   └── test_config.py     # 配置系统测试
-│
-├── models/                # 模型文件目录
-│   ├── 20241118_143022_random/  # 版本化训练会话目录
-│   │   ├── metadata.json         # 训练元数据
-│   │   ├── go_model_best_v1_loss_0.123.pth
-│   │   ├── go_model_best_v1_loss_0.123.onnx
-│   │   └── checkpoints/          # 检查点文件
-│   ├── 20241118_150245_selfplay/ # 另一个训练会话
-│   ├── latest/                   # 符号链接到最新模型
-│   │   ├── go_model_best_v1_loss_0.123.pth
-│   │   └── go_model_best_v1_loss_0.123.onnx
-│   ├── go_model.onnx            # 兼容性：ONNX格式模型
-│   ├── go_model_best.pth        # 兼容性：PyTorch最佳模型
-│   └── go_model.onnx.data       # 兼容性：ONNX模型数据文件
-│
+│  
 ├── logs/                  # 训练日志目录
 ├── scripts/               # 工具脚本目录
 └── target/                # 编译目标目录
@@ -117,6 +101,24 @@ pip install pygame
 
 # 可选：ONNX GPU推理
 pip install onnxruntime-gpu
+```
+
+### 1.1 模型路径说明 (v2.1+)
+
+> **重要**: 从v2.1版本开始，模型文件保存在时间戳目录中，不再使用固定的 `models/go_model.onnx` 路径。
+
+```bash
+# 查看训练结果目录
+ls -lt models/                    # 按时间显示训练目录
+
+# 查看最新训练的模型文件
+LATEST_DIR=$(ls -1t models/ | head -1)
+ls models/$LATEST_DIR/           # 显示: model_X.XXX.pth, model_X.XXX.onnx, checkpoints/, metadata.json
+
+# 设置最新模型变量（用于后续命令）
+LATEST_MODEL=$(ls -1t models/ | head -1 | xargs -I {} find models/{} -name "*.onnx" | head -1)
+echo "Latest model: $LATEST_MODEL"
+```
 
 # 开发环境额外依赖
 pip install pytest pytest-cov black flake8
@@ -213,96 +215,70 @@ python train.py --mode random --board-size 9 --num-games 100 --epochs 20
 python train.py --mode random  --num-games 20 --epochs 10
 ```
 
-#### 🆕 版本化训练系统（推荐）
+#### 🆕 简化版本管理训练系统（默认启用）
 
-**基础版本化训练**
+**基础训练命令**
 ```bash
-# 版本化随机训练 - 每次训练独立保存，永不覆盖
-python train.py --mode random --versioned --num-games 500 --epochs 50
+# 随机训练 - 每次训练独立保存，永不覆盖
+python train.py --mode random --num-games 500 --epochs 50
 
-# 版本化自我对弈训练
-python train.py --mode selfplay --versioned --num-games 200
+# 自我对弈训练（自动版本管理）
+python train.py --mode selfplay --num-games 200
 
-# 版本化混合训练
-python train.py --mode mixed --versioned --num-games 300 --epochs 30
+# 混合训练（自动版本管理）
+python train.py --mode mixed --num-games 300 --epochs 30
 
-# 小棋盘版本化快速训练
-python train.py --mode random --board-size 9 --num-games 100 --epochs 20 --versioned
+# 小棋盘快速训练（自动版本管理）
+python train.py --mode random --board-size 9 --num-games 100 --epochs 20
 ```
 
-**版本化训练输出示例**
+**简化版本管理训练输出示例**
 ```bash
-# 第一次训练
-python train.py --mode random --versioned --epochs 10
-# 🆕 Using versioned model management
-# Model saved to: models/20241118_143022_random/go_model_best_v1_loss_0.234.pth
-# ONNX model saved to: models/20241118_143022_random/go_model_best_v1_loss_0.234.onnx
+# 第一次训练（现在无需--versioned参数！）
+python train.py --mode random --epochs 10
+# 🆕 Using simplified versioned model management
+# 📁 Model directory: models/20241118_143022
+# 📄 Model file: model_0.234.pth
+# 🔧 ONNX file: model_0.234.onnx
 
-# 第二次训练 - 不会覆盖第一次！
-python train.py --mode random --versioned --epochs 15
-# 🆕 Using versioned model management
-# Model saved to: models/20241118_150845_random/go_model_best_v2_loss_0.156.pth
-# ONNX model saved to: models/20241118_150845_random/go_model_best_v2_loss_0.156.onnx
+# 第二次训练 - 自动保存到新目录，不会覆盖！
+python train.py --mode random --epochs 15
+# 🆕 Using simplified versioned model management
+# 📁 Model directory: models/20241118_150845
+# 📄 Model file: model_0.156.pth
+# 🔧 ONNX file: model_0.156.onnx
 
-# 访问最新模型
-ls models/latest/
-# go_model_best_v2_loss_0.156.pth -> ../20241118_150845_random/go_model_best_v2_loss_0.156.pth
-# go_model_best_v2_loss_0.156.onnx -> ../20241118_150845_random/go_model_best_v2_loss_0.156.onnx
+# 查看训练结果
+ls models/
+# 20241118_143022/  20241118_150845/
+
+ls models/20241118_150845/
+# model_0.156.pth  model_0.156.onnx  checkpoints/  metadata.json
 ```
 
-**版本化训练的文件结构**
+**简化版本管理的文件结构**
 ```bash
 models/
-├── 20241118_143022_random/          # 第一次训练会话
-│   ├── metadata.json               # 详细训练元数据
-│   ├── go_model_best_v1_loss_0.234.pth
-│   ├── go_model_best_v1_loss_0.234.onnx
-│   └── checkpoints/                # 训练检查点
+├── 20241118_143022/              # 第一次训练会话（时间戳目录）
+│   ├── metadata.json             # 训练元数据
+│   ├── model_0.234.pth          # 统一文件命名格式
+│   ├── model_0.234.onnx         # 对应ONNX文件
+│   └── checkpoints/             # 训练检查点
 │       ├── epoch_5.pth
 │       └── epoch_10.pth
-├── 20241118_150845_random/          # 第二次训练会话
+├── 20241118_150845/              # 第二次训练会话
 │   ├── metadata.json
-│   ├── go_model_best_v2_loss_0.156.pth
-│   ├── go_model_best_v2_loss_0.156.onnx
+│   ├── model_0.156.pth          # 性能更好的模型
+│   ├── model_0.156.onnx
 │   └── checkpoints/
-└── latest/                          # 符号链接到最新模型
-    ├── go_model_best_v2_loss_0.156.pth
-    └── go_model_best_v2_loss_0.156.onnx
+└── 20241118_163018/              # 自我对弈训练
+    ├── metadata.json
+    ├── model_0.089.pth
+    ├── model_0.089.onnx
+    └── checkpoints/
 ```
 
-**查看训练元数据**
-```bash
-# 查看第一次训练的详细信息
-cat models/20241118_143022_random/metadata.json
-# {
-#   "session_info": {
-#     "session_id": "20241118_143022_random",
-#     "start_time": "2024-11-18T14:30:22",
-#     "end_time": "2024-11-18T14:35:45",
-#     "total_duration": 323,
-#     "training_mode": "random",
-#     "device": "cuda:0",
-#     "model_parameters": 2547395
-#   },
-#   "model_config": {
-#     "board_size": 19,
-#     "num_channels": 128,
-#     "num_residual_blocks": 5
-#   },
-#   "training_config": {
-#     "learning_rate": 0.001,
-#     "batch_size": 32,
-#     "epochs": 10,
-#     "num_games": 500
-#   },
-#   "performance_metrics": {
-#     "loss": 0.234,
-#     "accuracy": 0.766,
-#     "epoch": 10
-#   },
-#   "version_history": [...]
-# }
-```
+> **💡 文件命名规则**: 从v2.1开始，统一使用 `model_损失值.pth/onnx` 格式，不再使用训练模式前缀。
 
 #### 高级训练配置
 
@@ -335,40 +311,44 @@ python train.py --config my_config.json --mode mixed
 | `--learning-rate` | 0.001 | 学习率 |
 | `--config` | None | 配置文件路径 |
 | `--resume` | None | 恢复训练的检查点路径 |
-| `--versioned` | False | **🆕 启用版本化模型管理（推荐）** |
+
+> **💡 注意**: 所有训练现在都自动使用简化版本管理系统，无需额外参数！
 
 ### 对弈系统
+
+> **💡 模型路径提示**: 训练完成后，模型保存在 `models/时间戳/` 目录中，使用 `ls -lt models/` 查看最新的训练结果。
 
 #### AI对战模式
 
 ```bash
-# 基本对战（GUI模式）
-python battle.py --model1 models/go_model.onnx --model2 models/go_model.onnx --games 5 --display-mode gui
+# 基本对战（GUI模式）- 使用最新训练的模型
+LATEST_MODEL=$(ls -1t models/ | head -1 | xargs -I {} find models/{} -name "*.onnx" | head -1)
+python battle.py --model1 $LATEST_MODEL --model2 $LATEST_MODEL --games 5 --display-mode gui
 
 # 文本模式对战（快速，无GUI）
-python battle.py --model1 models/go_model.onnx --model2 models/go_model.onnx --games 10 --display-mode text
+python battle.py --model1 $LATEST_MODEL --model2 $LATEST_MODEL --games 10 --display-mode text
 
 # 不同棋盘大小
-python battle.py --model1 models/go_model.onnx --model2 models/go_model.onnx --board-size 9 --games 3 --delay 200
+python battle.py --model1 $LATEST_MODEL --model2 $LATEST_MODEL --board-size 9 --games 3 --delay 200
 
 # 显示落子概率（GUI模式）
-python battle.py --model1 models/go_model.onnx --model2 models/go_model.onnx --show-prob --display-mode gui
+python battle.py --model1 $LATEST_MODEL --model2 $LATEST_MODEL --show-prob --display-mode gui
 
 # 混合模式（文本+GUI）
-python battle.py --model1 models/go_model.onnx --model2 models/go_model.onnx --games 3 --display-mode both
+python battle.py --model1 $LATEST_MODEL --model2 $LATEST_MODEL --games 3 --display-mode both
 ```
 
 #### 单模型测试
 
 ```bash
 # 测试模型决策能力（文本模式）
-python battle.py --mode test --model models/go_model.onnx --moves 20 --display-mode text
+python battle.py --mode test --model $LATEST_MODEL --moves 20 --display-mode text
 
 # GUI测试模式
-python battle.py --mode test --model models/go_model.onnx --moves 10 --display-mode gui
+python battle.py --mode test --model $LATEST_MODEL --moves 10 --display-mode gui
 
 # 快速测试（5步）
-python battle.py --mode test --model models/go_model.onnx --moves 5 --display-mode text
+python battle.py --mode test --model $LATEST_MODEL --moves 5 --display-mode text
 ```
 
 
@@ -377,11 +357,13 @@ python battle.py --mode test --model models/go_model.onnx --moves 5 --display-mo
 | 参数 | 默认值 | 说明 |
 |------|--------|------|
 | `--mode` | battle | 模式：battle/test |
-| `--model1` | models/go_model.onnx | 第一个ONNX模型路径 |
-| `--model2` | models/go_model.onnx | 第二个ONNX模型路径 |
+| `--model1` | - | 第一个ONNX模型路径（建议使用最新模型） |
+| `--model2` | - | 第二个ONNX模型路径（建议使用最新模型） |
 | `--model` | - | 测试模式的模型路径 |
 | `--games` | 5 | 对弈局数 |
 | `--moves` | 10 | 测试模式步数 |
+
+> **💡 模型路径提示**: 使用 `$LATEST_MODEL` 变量自动获取最新训练的模型，或者查看 `models/` 目录选择特定时间戳的模型。
 | `--board-size` | 19 | 棋盘大小：9/13/19 |
 | `--delay` | 500 | 落子延迟(毫秒) |
 | `--display-mode` | gui | 显示模式：gui/text/both |
@@ -931,6 +913,95 @@ MIT License - 详见 [LICENSE](LICENSE) 文件
 1. 查看[常见问题](#-常见问题)
 2. 运行测试：`python -m pytest tests/`
 3. 提交Issue或Pull Request
+
+## 🔄 更新日志
+
+### v2.0 - 训练系统重构 (2025-01-18)
+
+#### 🐛 关键Bug修复
+- **策略损失函数修复**: 修复了使用`CrossEntropyLoss`处理one-hot编码策略向量的关键错误，现在使用正确的`BCEWithLogitsLoss`
+- **内存管理优化**: 解决大数据集训练时的内存溢出问题
+
+#### ⚡ 性能优化
+- **流式数据生成**: 新增`StreamingDataGenerator`支持分块生成大型数据集，避免内存不足
+- **分块数据集**: `ChunkedDataset`支持从磁盘加载大数据集，智能缓存管理
+- **设备管理标准化**: 统一GPU/CPU设备管理，自动检测和配置最佳设备
+
+#### 🔧 训练增强
+- **多种损失函数**: 支持BCE、KLDiv、Focal Loss（策略）和MSE、BCE、Huber Loss（价值）
+- **可配置损失权重**: 灵活调整策略和价值学习的相对重要性
+- **梯度裁剪**: 防止梯度爆炸，提升训练稳定性
+- **全面错误处理**: 批次级错误恢复，NaN/Inf检测和数据验证
+
+#### 🛡️ 稳定性提升
+- **配置验证**: 全面的参数验证，包括GPU内存需求估算
+- **错误恢复**: 训练失败批次自动跳过，不影响整体训练进程
+- **数据质量检查**: 输入数据维度验证和异常值检测
+- **设备兼容性**: 自动检测CUDA可用性，智能回退CPU
+
+#### 📊 内存管理
+- **智能内存估算**: 根据模型参数估算GPU内存需求
+- **流式处理**: 大型数据集分块处理，支持10000+游戏训练
+- **缓存优化**: LRU缓存策略平衡内存使用和性能
+
+#### 🎯 使用建议
+```python
+# 使用新的损失函数配置
+config = {
+    'policy_loss': 'focal',  # 适用于类别不平衡
+    'value_loss': 'huber',   # 对异常值更鲁棒
+    'policy_weight': 1.0,
+    'value_weight': 2.0
+}
+
+# 大数据集训练
+from src.training.dataset import StreamingDataGenerator
+generator = StreamingDataGenerator(board_size=9, chunk_size=1000)
+generator.generate_large_dataset(5000, 'data/large_dataset')
+```
+
+#### ⚠️ 重要提示
+- **模型兼容性**: 由于损失函数变更，旧版本模型需要重新训练
+- **内存需求**: 建议至少8GB GPU内存训练19x19模型
+- **数据格式**: 新版本完全向后兼容现有数据格式
+
+### v2.1 - 版本管理系统简化 (2025-01-18)
+
+#### 🎉 重大变更
+- **默认启用版本管理**: 移除`--versioned`参数，所有训练自动使用时间戳目录
+- **简化文件命名**: 采用`模式_损失值.pth`格式，如`best_selfplay_0.156.pth`
+- **移除符号链接**: 不再创建`latest/`目录，直接使用时间戳目录
+
+#### 🔧 使用体验优化
+- **零学习成本**: `python train.py --mode random --epochs 10` 即可使用所有新功能
+- **直观文件结构**: `models/20251118_222030/best_selfplay_0.156.pth`
+- **自动模型组织**: 每次训练独立保存，永不覆盖
+
+#### 📂 新的目录结构
+```
+models/
+├── 20251118_222030/              # 时间戳目录
+│   ├── best_selfplay_0.156.pth   # 简洁文件命名
+│   ├── best_selfplay_0.156.onnx  # 对应ONNX文件
+│   ├── checkpoints/              # 检查点目录
+│   └── metadata.json             # 训练元数据
+└── 20251118_143022/              # 上次训练
+```
+
+#### ⚠️ 迁移说明
+- **命令行变更**: 移除`--versioned`参数，新版本无需额外参数
+- **路径变更**: 模型路径从`models/latest/model.onnx`改为`models/时间戳/model.onnx`
+- **查找最新**: 使用`ls -lt models/`查看最新训练结果
+
+#### 💡 实用提示
+```bash
+# 查看最新训练结果
+ls -lt models/
+
+# 使用最新模型对战
+LATEST_MODEL=$(ls -1t models/ | head -1 | xargs -I {} find models/{} -name "*.onnx" | head -1)
+python battle.py --model1 $LATEST_MODEL --model2 $LATEST_MODEL --games 5
+```
 
 ---
 

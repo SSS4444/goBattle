@@ -15,43 +15,150 @@ from typing import Dict, Any, Optional
 # 本地模块
 from ..model.network import GoModel
 from ..model.utils import save_model_with_versioning, export_to_onnx_with_versioning
+from ..utils.device import DeviceManager
 
 
 class Trainer:
     """围棋模型训练器"""
 
-    def __init__(self, model: GoModel, config: Dict[str, Any] = None):
+    def __init__(self, model: GoModel, config: Dict[str, Any] = None, session_id: str = None):
         """
         初始化训练器
 
         Args:
             model: 要训练的模型
             config: 训练配置
+            session_id: 外部传入的会话ID，如果为None则自动生成
         """
         self.model = model
         self.config = config or {}
-        self.device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+
+        # 使用外部传入的session_id或生成新的
+        if session_id:
+            self.session_id = session_id
+            training_mode = self.config.get('training_mode', 'training')
+            self.session_id_full = f"{self.session_id}_{training_mode}"
+        else:
+            # 生成统一的会话ID（训练开始时间戳）
+            from datetime import datetime
+            training_mode = self.config.get('training_mode', 'training')
+            self.session_id = datetime.now().strftime('%Y%m%d_%H%M%S')
+            self.session_id_full = f"{self.session_id}_{training_mode}"
+
+        # 设备管理
+        use_gpu = self.config.get('use_gpu', None) if isinstance(config, dict) else None
+        if isinstance(config, dict) and 'train_config' in config:
+            use_gpu = config['train_config'].get('use_gpu', None)
+
+        self.device_manager = DeviceManager(use_gpu)
+        self.device = self.device_manager.device
+
+        # 将模型配置到设备
+        self.model = self.device_manager.configure_model(self.model)
 
         # 训练参数
         self.learning_rate = self.config.get('learning_rate', 0.001)
 
-        # 将模型移到设备
-        self.model.to(self.device)
-
         # 优化器
         self.optimizer = optim.Adam(self.model.parameters(), lr=self.learning_rate)
 
-        # 损失函数
-        self.policy_loss_fn = nn.CrossEntropyLoss()
-        self.value_loss_fn = nn.MSELoss()
+        # 损失函数配置
+        policy_loss_type = self.config.get('policy_loss', 'bce')
+        value_loss_type = self.config.get('value_loss', 'mse')
+
+        # 策略损失函数
+        if policy_loss_type == 'bce':
+            self.policy_loss_fn = nn.BCEWithLogitsLoss()
+            print("使用 BCEWithLogitsLoss 作为策略损失函数")
+        elif policy_loss_type == 'kldiv':
+            self.policy_loss_fn = nn.KLDivLoss(reduction='batchmean')
+            print("使用 KLDivLoss 作为策略损失函数")
+        elif policy_loss_type == 'focal':
+            self.policy_loss_fn = self._create_focal_loss()
+            print("使用 Focal Loss 作为策略损失函数")
+        else:
+            self.policy_loss_fn = nn.BCEWithLogitsLoss()
+            print(f"未知的策略损失类型 {policy_loss_type}，使用默认的 BCEWithLogitsLoss")
+
+        # 价值损失函数
+        if value_loss_type == 'mse':
+            self.value_loss_fn = nn.MSELoss()
+            print("使用 MSE 作为价值损失函数")
+        elif value_loss_type == 'bce':
+            self.value_loss_fn = nn.BCEWithLogitsLoss()
+            print("使用 BCEWithLogitsLoss 作为价值损失函数")
+        elif value_loss_type == 'huber':
+            self.value_loss_fn = nn.HuberLoss()
+            print("使用 Huber Loss 作为价值损失函数")
+        else:
+            self.value_loss_fn = nn.MSELoss()
+            print(f"未知的价值损失类型 {value_loss_type}，使用默认的 MSE")
+
+        # 损失权重
+        self.policy_weight = self.config.get('policy_weight', 1.0)
+        self.value_weight = self.config.get('value_weight', 1.0)
+        print(f"策略损失权重: {self.policy_weight}, 价值损失权重: {self.value_weight}")
 
         # 训练元数据初始化
         self.training_metadata = self._initialize_metadata()
+
+    def _create_focal_loss(self, alpha: float = 1.0, gamma: float = 2.0):
+        """创建 Focal Loss 用于处理类别不平衡"""
+        class FocalLoss(nn.Module):
+            def __init__(self, alpha=1.0, gamma=2.0):
+                super().__init__()
+                self.alpha = alpha
+                self.gamma = gamma
+                self.bce_loss = nn.BCEWithLogitsLoss(reduction='none')
+
+            def forward(self, inputs, targets):
+                bce_loss = self.bce_loss(inputs, targets)
+                pt = torch.exp(-bce_loss)
+                focal_loss = self.alpha * (1 - pt) ** self.gamma * bce_loss
+                return focal_loss.mean()
+
+        return FocalLoss(alpha, gamma)
+
+    def _compute_loss(self, policy_logits: torch.Tensor, target_policies: torch.Tensor,
+                     pred_values: torch.Tensor, target_values: torch.Tensor) -> tuple:
+        """
+        计算加权损失
+
+        Args:
+            policy_logits: 策略预测
+            target_policies: 策略目标
+            pred_values: 价值预测
+            target_values: 价值目标
+
+        Returns:
+            policy_loss, value_loss, total_loss
+        """
+        # 策略损失
+        if isinstance(self.policy_loss_fn, nn.KLDivLoss):
+            # KLDivLoss需要log概率和目标概率
+            log_probs = torch.log_softmax(policy_logits, dim=1)
+            policy_loss = self.policy_loss_fn(log_probs, target_policies)
+        else:
+            policy_loss = self.policy_loss_fn(policy_logits, target_policies)
+
+        # 价值损失
+        if isinstance(self.value_loss_fn, nn.BCEWithLogitsLoss):
+            # 将±1的目标值转换为0/1用于BCE
+            target_values_bce = (target_values + 1.0) / 2.0
+            value_loss = self.value_loss_fn(pred_values, target_values_bce)
+        else:
+            value_loss = self.value_loss_fn(pred_values, target_values)
+
+        # 加权总损失
+        total_loss = self.policy_weight * policy_loss + self.value_weight * value_loss
+
+        return policy_loss, value_loss, total_loss
 
     def _initialize_metadata(self) -> Dict[str, Any]:
         """初始化训练元数据"""
         return {
             'session_info': {
+                'session_id': self.session_id,  # 使用纯时间戳作为会话ID
                 'start_time': datetime.now().isoformat(),
                 'device': str(self.device),
                 'model_parameters': sum(p.numel() for p in self.model.parameters()),
@@ -87,36 +194,80 @@ class Trainer:
         total_policy_loss = 0.0
         total_value_loss = 0.0
         num_batches = 0
+        failed_batches = 0
 
-        for batch_idx, (states, target_policies, target_values) in enumerate(train_loader):
-            states = states.to(self.device)
-            target_policies = target_policies.to(self.device)
-            target_values = target_values.to(self.device)
+        try:
+            for batch_idx, (states, target_policies, target_values) in enumerate(train_loader):
+                try:
+                    states, target_policies, target_values = self.device_manager.move_to_device(
+                        states, target_policies, target_values
+                    )
 
-            # 前向传播
-            policy_logits, pred_values = self.model(states)
+                    # 验证输入数据
+                    if states.dim() != 4:
+                        raise ValueError(f"期望4D输入，得到{states.dim()}D")
+                    if target_policies.dim() != 2:
+                        raise ValueError(f"期望2D策略目标，得到{target_policies.dim()}D")
 
-            # 计算损失
-            policy_loss = self.policy_loss_fn(policy_logits, target_policies)
-            value_loss = self.value_loss_fn(pred_values, target_values)
-            loss = policy_loss + value_loss
+                    # 前向传播
+                    policy_logits, pred_values = self.model(states)
 
-            # 反向传播
-            self.optimizer.zero_grad()
-            loss.backward()
-            self.optimizer.step()
+                    # 检查模型输出
+                    if torch.isnan(policy_logits).any() or torch.isnan(pred_values).any():
+                        print(f"警告: 批次 {batch_idx+1} 包含NaN输出，跳过此批次")
+                        failed_batches += 1
+                        continue
 
-            # 累计损失
-            total_loss += loss.item()
-            total_policy_loss += policy_loss.item()
-            total_value_loss += value_loss.item()
-            num_batches += 1
+                    # 计算损失
+                    policy_loss, value_loss, loss = self._compute_loss(
+                        policy_logits, target_policies, pred_values, target_values
+                    )
 
-            # 定期打印进度
-            if (batch_idx + 1) % 10 == 0:
-                print(f"Batch [{batch_idx+1}/{len(train_loader)}], "
-                      f"Loss: {loss.item():.4f}, Policy Loss: {policy_loss.item():.4f}, "
-                      f"Value Loss: {value_loss.item():.4f}")
+                    # 检查损失值
+                    if torch.isnan(loss) or torch.isinf(loss):
+                        print(f"警告: 批次 {batch_idx+1} 损失异常，跳过此批次")
+                        failed_batches += 1
+                        continue
+
+                    # 反向传播
+                    self.optimizer.zero_grad()
+                    loss.backward()
+
+                    # 梯度裁剪防止梯度爆炸
+                    torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=1.0)
+
+                    self.optimizer.step()
+
+                    # 累计损失
+                    total_loss += loss.item()
+                    total_policy_loss += policy_loss.item()
+                    total_value_loss += value_loss.item()
+                    num_batches += 1
+
+                    # 定期打印进度
+                    if (batch_idx + 1) % 10 == 0:
+                        print(f"Batch [{batch_idx+1}/{len(train_loader)}], "
+                              f"Loss: {loss.item():.4f}, Policy Loss: {policy_loss.item():.4f}, "
+                              f"Value Loss: {value_loss.item():.4f}")
+
+                except RuntimeError as e:
+                    print(f"错误: 批次 {batch_idx+1} 训练失败 - {str(e)}")
+                    failed_batches += 1
+                    continue
+                except Exception as e:
+                    print(f"未知错误: 批次 {batch_idx+1} - {str(e)}")
+                    failed_batches += 1
+                    continue
+
+        except Exception as e:
+            print(f"严重错误: epoch训练失败 - {str(e)}")
+            raise
+
+        if failed_batches > 0:
+            print(f"警告: 本epoch有 {failed_batches} 个批次训练失败")
+
+        if num_batches == 0:
+            raise RuntimeError("本epoch没有任何成功训练的批次")
 
         # 计算平均损失
         avg_loss = total_loss / num_batches
@@ -126,7 +277,9 @@ class Trainer:
         return {
             'loss': avg_loss,
             'policy_loss': avg_policy_loss,
-            'value_loss': avg_value_loss
+            'value_loss': avg_value_loss,
+            'successful_batches': num_batches,
+            'failed_batches': failed_batches
         }
 
     def validate(self, val_loader: DataLoader) -> Dict[str, float]:
@@ -144,26 +297,60 @@ class Trainer:
         total_policy_loss = 0.0
         total_value_loss = 0.0
         num_batches = 0
+        failed_batches = 0
 
-        with torch.no_grad():
-            for states, target_policies, target_values in val_loader:
-                states = states.to(self.device)
-                target_policies = target_policies.to(self.device)
-                target_values = target_values.to(self.device)
+        try:
+            with torch.no_grad():
+                for batch_idx, (states, target_policies, target_values) in enumerate(val_loader):
+                    try:
+                        states, target_policies, target_values = self.device_manager.move_to_device(
+                            states, target_policies, target_values
+                        )
 
-                # 前向传播
-                policy_logits, pred_values = self.model(states)
+                        # 验证输入数据
+                        if states.dim() != 4:
+                            raise ValueError(f"期望4D输入，得到{states.dim()}D")
 
-                # 计算损失
-                policy_loss = self.policy_loss_fn(policy_logits, target_policies)
-                value_loss = self.value_loss_fn(pred_values, target_values)
-                loss = policy_loss + value_loss
+                        # 前向传播
+                        policy_logits, pred_values = self.model(states)
 
-                # 累计损失
-                total_loss += loss.item()
-                total_policy_loss += policy_loss.item()
-                total_value_loss += value_loss.item()
-                num_batches += 1
+                        # 检查模型输出
+                        if torch.isnan(policy_logits).any() or torch.isnan(pred_values).any():
+                            print(f"警告: 验证批次 {batch_idx+1} 包含NaN输出，跳过")
+                            failed_batches += 1
+                            continue
+
+                        # 计算损失
+                        policy_loss, value_loss, loss = self._compute_loss(
+                            policy_logits, target_policies, pred_values, target_values
+                        )
+
+                        # 检查损失值
+                        if torch.isnan(loss) or torch.isinf(loss):
+                            print(f"警告: 验证批次 {batch_idx+1} 损失异常，跳过")
+                            failed_batches += 1
+                            continue
+
+                        # 累计损失
+                        total_loss += loss.item()
+                        total_policy_loss += policy_loss.item()
+                        total_value_loss += value_loss.item()
+                        num_batches += 1
+
+                    except Exception as e:
+                        print(f"错误: 验证批次 {batch_idx+1} 失败 - {str(e)}")
+                        failed_batches += 1
+                        continue
+
+        except Exception as e:
+            print(f"严重错误: 验证失败 - {str(e)}")
+            raise
+
+        if failed_batches > 0:
+            print(f"警告: 验证中有 {failed_batches} 个批次失败")
+
+        if num_batches == 0:
+            raise RuntimeError("验证没有任何成功处理的批次")
 
         # 计算平均损失
         avg_loss = total_loss / num_batches
@@ -173,7 +360,9 @@ class Trainer:
         return {
             'loss': avg_loss,
             'policy_loss': avg_policy_loss,
-            'value_loss': avg_value_loss
+            'value_loss': avg_value_loss,
+            'successful_batches': num_batches,
+            'failed_batches': failed_batches
         }
 
     def train(self, train_loader: DataLoader, val_loader: DataLoader = None,
@@ -308,8 +497,7 @@ class Trainer:
 
             # 保存检查点到会话目录
             if (epoch + 1) % 5 == 0 or epoch == num_epochs - 1:
-                session_id = f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_{training_mode}"
-                session_dir = f"{models_dir}/{session_id}"
+                session_dir = f"{models_dir}/{self.session_id}"
                 checkpoint_dir = f"{session_dir}/checkpoints"
                 os.makedirs(checkpoint_dir, exist_ok=True)
                 checkpoint_path = f"{checkpoint_dir}/epoch_{epoch+1}.pth"

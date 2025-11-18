@@ -13,22 +13,29 @@ import random
 # 本地模块
 from ..game.engine import GoGame
 from ..model.network import GoModel
+from ..utils.device import DeviceManager
 
 
 class SelfPlayGenerator:
     """自我对弈数据生成器"""
 
-    def __init__(self, model: GoModel, board_size: int = 19):
+    def __init__(self, model: GoModel, board_size: int = 19, temperature: float = 1.0):
         """
         初始化自我对弈生成器
 
         Args:
             model: 围棋模型
             board_size: 棋盘大小
+            temperature: 默认温度参数
         """
         self.model = model
         self.board_size = board_size
-        self.device = next(model.parameters()).device
+        self.temperature = temperature
+
+        # 使用模型当前的设备，确保一致性
+        model_device = next(model.parameters()).device
+        self.device_manager = DeviceManager(use_gpu=(model_device.type == 'cuda'))
+        self.device = self.device_manager.device
 
     def generate_game(self, temperature: float = 1.0, max_moves: int = 200) -> Tuple[List, List, float]:
         """
@@ -90,7 +97,7 @@ class SelfPlayGenerator:
 
         # 使用模型预测
         with torch.no_grad():
-            state_tensor = torch.FloatTensor(state).unsqueeze(0).to(self.device)
+            state_tensor = self.device_manager.move_to_device(torch.FloatTensor(state).unsqueeze(0))[0]
             policy_logits, _ = self.model(state_tensor)
             policy_probs = torch.softmax(policy_logits / temperature, dim=1).cpu().numpy()[0]
 

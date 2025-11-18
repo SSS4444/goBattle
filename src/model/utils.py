@@ -100,30 +100,6 @@ def save_metadata(session_dir: str, metadata: Dict[str, Any]):
     print(f"Metadata saved to {metadata_path}")
 
 
-def create_symlink_to_latest(models_dir: str, session_dir: str, model_filename: str):
-    """
-    创建符号链接到最新模型
-
-    Args:
-        models_dir: 模型根目录
-        session_dir: 会话目录
-        model_filename: 模型文件名
-    """
-    latest_dir = os.path.join(models_dir, "latest")
-    os.makedirs(latest_dir, exist_ok=True)
-
-    source_path = os.path.join(session_dir, model_filename)
-    link_path = os.path.join(latest_dir, model_filename)
-
-    # 删除已存在的符号链接
-    if os.path.exists(link_path):
-        os.remove(link_path)
-
-    try:
-        os.symlink(source_path, link_path)
-        print(f"Created symlink: {link_path} -> {source_path}")
-    except OSError:
-        print(f"Warning: Could not create symlink {link_path}")
 
 
 def save_model_with_versioning(model: GoModel,
@@ -148,16 +124,20 @@ def save_model_with_versioning(model: GoModel,
     Returns:
         Dict[str, str]: 保存的文件路径字典
     """
-    # 生成会话ID和目录
-    session_id = metadata.get('session_info', {}).get('session_id', generate_session_id(training_mode))
+    # 从metadata获取会话ID（应该是纯时间戳）
+    session_id = metadata.get('session_info', {}).get('session_id')
+    if not session_id:
+        # 如果没有会话ID，生成新的时间戳
+        from datetime import datetime
+        session_id = datetime.now().strftime('%Y%m%d_%H%M%S')
+
     session_dir = create_session_directory(models_dir, session_id)
 
-    # 生成模型文件名
-    base_name = f"go_model_{training_mode}"
-    if training_mode == "selfplay" or (is_final and metrics.get('loss', 0) < 0.5):
-        base_name = "go_model_best"
+    # 生成简化的模型文件名
+    loss = metrics.get('loss', 0)
+    # 统一使用简单的命名格式：model_损失值.pth
+    model_filename = f"model_{loss:.3f}.pth"
 
-    model_filename = generate_model_filename(base_name, metrics, version)
     model_path = os.path.join(session_dir, model_filename)
 
     # 增强元数据
@@ -187,10 +167,6 @@ def save_model_with_versioning(model: GoModel,
 
     # 保存元数据
     save_metadata(session_dir, enhanced_metadata)
-
-    # 创建符号链接
-    if is_final:
-        create_symlink_to_latest(models_dir, session_dir, model_filename)
 
     return {
         'model_path': model_path,
@@ -285,36 +261,51 @@ def export_to_onnx_with_versioning(model_path: str,
     if board_size is None:
         board_size = model.board_size
 
-    # 确保模型在CPU上以便ONNX导出
-    model = model.cpu()
+    # 检查模型设备并确保完全迁移到CPU
+    model_device = next(model.parameters()).device
+    if model_device != torch.device('cpu'):
+        print(f"Moving model from {model_device} to CPU for ONNX export (versioning)...")
+        model = model.cpu()
+        # 强制清理CUDA缓存
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
-    # 创建示例输入（确保在CPU上）
-    dummy_input = torch.randn(1, 3, board_size, board_size).cpu()
+    # 验证模型确实在CPU上
+    final_device = next(model.parameters()).device
+    if final_device != torch.device('cpu'):
+        raise RuntimeError(f"Failed to move model to CPU in versioning export. Current device: {final_device}")
+
+    # 创建示例输入（显式指定CPU设备）
+    dummy_input = torch.randn(1, 3, board_size, board_size, device='cpu')
 
     # 确保目录存在
     os.makedirs(os.path.dirname(onnx_path), exist_ok=True)
 
-    # 导出模型
-    torch.onnx.export(
-        model,
-        dummy_input,
-        onnx_path,
-        export_params=True,
-        opset_version=11,
-        do_constant_folding=True,
-        input_names=['input'],
-        output_names=['policy', 'value'],
-        dynamic_axes={
-            'input': {0: 'batch_size'},
-            'policy': {0: 'batch_size'},
-            'value': {0: 'batch_size'}
-        }
-    )
-    print(f"ONNX model exported to {onnx_path}")
-
-    # 创建符号链接
-    models_dir = os.path.dirname(session_dir)
-    create_symlink_to_latest(models_dir, session_dir, onnx_filename)
+    try:
+        # 导出模型
+        torch.onnx.export(
+            model,
+            dummy_input,
+            onnx_path,
+            export_params=True,
+            opset_version=11,
+            do_constant_folding=True,
+            input_names=['input'],
+            output_names=['policy', 'value'],
+            dynamic_axes={
+                'input': {0: 'batch_size'},
+                'policy': {0: 'batch_size'},
+                'value': {0: 'batch_size'}
+            }
+        )
+        print(f"ONNX model successfully exported to {onnx_path}")
+    except Exception as e:
+        if "cuda" in str(e).lower() or "device" in str(e).lower():
+            raise RuntimeError(f"Device-related error during ONNX versioning export: {e}\n"
+                             f"Model device: {next(model.parameters()).device}, "
+                             f"Input device: {dummy_input.device}") from e
+        else:
+            raise e
 
     return onnx_path
 
@@ -333,29 +324,48 @@ def export_to_onnx(model: GoModel, output_path: str, board_size: int = None):
     if board_size is None:
         board_size = model.board_size
 
-    # 确保模型在CPU上以便ONNX导出
-    model = model.cpu()
+    # 检查模型设备并确保完全迁移到CPU
+    model_device = next(model.parameters()).device
+    if model_device != torch.device('cpu'):
+        print(f"Moving model from {model_device} to CPU for ONNX export...")
+        model = model.cpu()
+        # 强制清理CUDA缓存
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
-    # 创建示例输入（确保在CPU上）
-    dummy_input = torch.randn(1, 3, board_size, board_size).cpu()
+    # 验证模型确实在CPU上
+    final_device = next(model.parameters()).device
+    if final_device != torch.device('cpu'):
+        raise RuntimeError(f"Failed to move model to CPU. Current device: {final_device}")
+
+    # 创建示例输入（显式指定CPU设备）
+    dummy_input = torch.randn(1, 3, board_size, board_size, device='cpu')
 
     # 确保目录存在
     os.makedirs(os.path.dirname(output_path), exist_ok=True)
 
-    # 导出模型
-    torch.onnx.export(
-        model,
-        dummy_input,
-        output_path,
-        export_params=True,
-        opset_version=11,
-        do_constant_folding=True,
-        input_names=['input'],
-        output_names=['policy', 'value'],
-        dynamic_axes={
-            'input': {0: 'batch_size'},
-            'policy': {0: 'batch_size'},
-            'value': {0: 'batch_size'}
-        }
-    )
-    print(f"Model exported to {output_path}")
+    try:
+        # 导出模型
+        torch.onnx.export(
+            model,
+            dummy_input,
+            output_path,
+            export_params=True,
+            opset_version=11,
+            do_constant_folding=True,
+            input_names=['input'],
+            output_names=['policy', 'value'],
+            dynamic_axes={
+                'input': {0: 'batch_size'},
+                'policy': {0: 'batch_size'},
+                'value': {0: 'batch_size'}
+            }
+        )
+        print(f"Model successfully exported to {output_path}")
+    except Exception as e:
+        if "cuda" in str(e).lower() or "device" in str(e).lower():
+            raise RuntimeError(f"Device-related error during ONNX export: {e}\n"
+                             f"Model device: {next(model.parameters()).device}, "
+                             f"Input device: {dummy_input.device}") from e
+        else:
+            raise e

@@ -10,35 +10,48 @@ GoBattle is a complete Go AI training and battle platform with neural network mo
 
 ### Training Models
 ```bash
-# Train a new model with random data
+# Train a new model with random data (auto version management)
 python train.py
 
 # Train with specific parameters
 python train.py --mode random --games 500 --epochs 50
 
 # Resume training from existing model
-python train.py --resume models/go_model.pth
+python train.py --resume models/20241118_143022/model_0.234.pth
 
 # Self-play training (after initial model is trained)
 python train.py --mode selfplay --games 200
+
+# Mixed training mode (random + selfplay)
+python train.py --mode mixed --epochs 30 --games 300
+
+# Small board training for faster development
+python train.py --mode random --board-size 9 --epochs 20
 ```
 
 ### Running Battles
 ```bash
-# Run AI vs AI battle with default models
-python battle.py
+# Run AI vs AI battle with latest trained model
+LATEST_MODEL=$(ls -1t models/ | head -1 | xargs -I {} find models/{} -name "*.onnx" | head -1)
+python battle.py --model1 $LATEST_MODEL --model2 $LATEST_MODEL --games 5
 
-# Battle with specific models
-python battle.py --model1 models/b1.onnx --model2 models/b2.onnx --games 10
+# Battle with specific models (find latest timestamped models)
+python battle.py --model1 models/20241118_150845/model_0.156.onnx --model2 models/20241118_150845/model_0.156.onnx --games 10
 
 # Custom battle settings
 python battle.py --board-size 9 --delay 200 --show-probabilities
+
+# Quick test with latest model
+python battle.py --mode test --model $LATEST_MODEL --moves 20
 ```
 
 ### Model Conversion
 ```bash
-# Convert PyTorch model to ONNX format
-python convert_to_onnx.py --input models/go_model.pth --output models/go_model.onnx
+# Convert PyTorch model to ONNX format (automatic during training)
+# Manual conversion for existing models:
+python convert_to_onnx.py --input models/20241118_150845/model_0.156.pth --output models/20241118_150845/model_0.156.onnx
+
+# Note: Training now automatically exports both .pth and .onnx files
 ```
 
 ### Testing
@@ -59,17 +72,22 @@ python -m unittest discover tests/
 ### Quick Start
 ```bash
 # One-click setup and demo
-python -c "
-import sys
-sys.path.append('.')
-from train import train_random_data
-from src.utils.config import default_config
-from src.model.utils import export_to_onnx
-config = default_config
-model = train_random_data(config)
-export_to_onnx(model, 'models/quick_start.onnx', config.board_size)
-print('Quick start model ready!')
-"
+python train.py --mode random --epochs 10
+
+# The above command will:
+# 1. Generate random training data
+# 2. Train a neural network model
+# 3. Save to models/timestamp/ directory
+# 4. Export both .pth and .onnx files
+# 5. Include checkpoints and metadata
+
+# Find your trained model:
+ls -lt models/                    # Shows latest training directory
+ls models/20241118_224204/       # Shows all files in latest training
+
+# Test the model:
+LATEST_MODEL=$(ls -1t models/ | head -1 | xargs -I {} find models/{} -name "*.onnx" | head -1)
+python battle.py --mode test --model $LATEST_MODEL --moves 20
 ```
 
 ## Architecture Overview
@@ -148,10 +166,40 @@ All settings are managed through `src/utils/config.py`:
 - Test with smaller board sizes (9x9) for faster execution
 
 ### File Organization
-- Models stored in `models/` directory (`.pth` for PyTorch, `.onnx` for inference)
+- Models stored in timestamped directories under `models/`
+- Each training session creates a unique `models/YYYYMMDD_HHMMSS/` directory
 - Training logs in `logs/` directory
 - Configuration centralized in `src/utils/config.py`
 - All core functionality in `src/` package structure
+
+### Model Storage Structure (v2.1+)
+```
+models/
+├── 20241118_143022/              # Training session timestamp
+│   ├── model_0.234.pth          # Trained PyTorch model
+│   ├── model_0.234.onnx         # ONNX inference model
+│   ├── checkpoints/             # Training checkpoints
+│   │   ├── epoch_5.pth
+│   │   └── epoch_10.pth
+│   └── metadata.json            # Training metadata
+├── 20241118_150845/              # Another training session
+│   ├── model_0.156.pth          # Better performing model
+│   ├── model_0.156.onnx
+│   ├── checkpoints/
+│   └── metadata.json
+```
+
+### Finding Latest Models
+```bash
+# List training sessions by time (newest first)
+ls -lt models/
+
+# Find latest ONNX model
+LATEST_MODEL=$(ls -1t models/ | head -1 | xargs -I {} find models/{} -name "*.onnx" | head -1)
+
+# Use in battle
+python battle.py --model1 $LATEST_MODEL --model2 $LATEST_MODEL --games 5
+```
 
 ### Common Patterns
 - Use Config class for all parameter management
