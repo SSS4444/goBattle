@@ -53,6 +53,27 @@ class Config:
             'num_games': 100,  # 自我对弈局数
         }
 
+        # AlphaZero参数
+        self.mcts_simulations = 800  # MCTS模拟次数
+        self.c_puct = 1.0  # PUCT探索常数
+        self.dirichlet_alpha = 0.3  # Dirichlet噪声参数
+        self.dirichlet_frac = 0.25  # Dirichlet噪声比例
+        self.temperature_threshold = 30  # 温度阈值（前N步使用高温）
+        self.replay_buffer_size = 100000  # 重放缓冲区大小
+        self.num_games_per_epoch = 1  # 每轮自对弈局数
+        self.checkpoint_freq = 10  # 检查点频率（轮数）
+
+        # AlphaZero评估参数
+        self.num_evaluation_games = 100  # 评估对局数
+        self.evaluation_interval = 50  # 评估间隔（轮数）
+        self.win_threshold = 0.55  # 胜率阈值（55%）
+        self.early_stopping_patience = 10  # 早停耐心
+
+        # AlphaZero损失权重
+        self.policy_weight = 1.0  # 策略损失权重
+        self.value_weight = 1.0  # 价值损失权重
+        self.reg_weight = 1e-4  # L2正则化权重
+
         # GUI设置
         self.gui_config = {
             'cell_size': 30,  # 每个格子的像素大小
@@ -96,6 +117,31 @@ class Config:
         if onnx_name:
             return os.path.join(self.paths['models_dir'], onnx_name)
         return self.paths['default_onnx']
+
+    def get(self, key: str, default=None):
+        """
+        获取配置参数（支持点号访问嵌套配置）
+
+        Args:
+            key: 参数键名，支持点号分隔（如 'train_config.learning_rate'）
+            default: 默认值
+
+        Returns:
+            参数值，如果不存在则返回默认值
+        """
+        if '.' in key:
+            # 处理嵌套配置
+            parts = key.split('.')
+            current = self
+            for part in parts:
+                if hasattr(current, part):
+                    current = getattr(current, part)
+                else:
+                    return default
+            return current
+        else:
+            # 直接属性访问
+            return getattr(self, key, default)
 
     def get_versioned_model_path(self, session_id: str, model_filename: str) -> str:
         """获取版本化模型路径"""

@@ -25,6 +25,9 @@ from src.model.utils import create_model, save_model, load_model, export_to_onnx
 from src.training.dataset import GoDataset, generate_random_game_data, split_dataset
 from src.training.trainer import Trainer
 from src.training.selfplay import SelfPlayGenerator
+from src.training.strategies import AlphaZeroStrategy
+from src.training.evaluator import Evaluator
+from src.utils.logger import Logger, log_hyperparameters
 
 
 def train_random_data(config: Config, resume_path: str = None):
@@ -63,8 +66,13 @@ def train_random_data(config: Config, resume_path: str = None):
         shuffle=False
     )
 
+    # 创建TensorBoard日志记录器
+    from datetime import datetime
+    session_id = datetime.now().strftime('%Y%m%d_%H%M%S')
+    logger = Logger(log_dir="logs", experiment_name=f"random_{session_id}")
+
     # 创建训练器
-    trainer = Trainer(model, config.train_config)
+    trainer = Trainer(model, config.train_config, session_id, logger)
 
     # 确保模型目录存在
     config.ensure_directories()
@@ -131,7 +139,10 @@ def train_random_data_versioned(config: Config, resume_path: str = None, session
     # 创建训练器
     training_config = config.train_config.copy()
     training_config['training_mode'] = 'random'
-    trainer = Trainer(model, training_config, session_id)
+
+    # 为selfplay创建logger
+    logger = Logger(log_dir="logs", experiment_name=f"selfplay_{session_id}")
+    trainer = Trainer(model, training_config, session_id, logger)
 
     # 确保模型目录存在
     config.ensure_directories()
@@ -275,7 +286,8 @@ def train_selfplay_versioned(config: Config, resume_path: str = None, session_id
         )
 
         # 创建训练器
-        trainer = Trainer(model, training_config, session_id)
+        logger = Logger(log_dir="logs", experiment_name=f"mixed_{session_id}")
+        trainer = Trainer(model, training_config, session_id, logger)
 
         # 使用版本化训练
         epochs_per_iteration = config.train_config['num_epochs'] // 2
@@ -303,11 +315,197 @@ def train_selfplay_versioned(config: Config, resume_path: str = None, session_id
     return all_results
 
 
+def train_alphazero(config: Config, resume_path: str = None, session_id: str = None):
+    """
+    AlphaZero training with MCTS-based self-play, evaluation, and early stopping.
+    """
+    print("=== AlphaZero Training ===")
+
+    # Create or load model
+    if resume_path and os.path.exists(resume_path):
+        print(f"Loading model from {resume_path}")
+        model = load_model(resume_path)
+    else:
+        print("Creating new model")
+        model = create_model(
+            config.board_size,
+            config.model_config['num_channels'],
+            config.model_config['num_residual_blocks']
+        )
+
+    # Create logger for TensorBoard monitoring
+    logger = Logger(log_dir="logs", experiment_name=f"alphazero_{session_id}")
+
+    # Create AlphaZero strategy
+    alphazero_config = {
+        'board_size': config.board_size,
+        'mcts_simulations': config.get('mcts_simulations', 800),
+        'c_puct': config.get('c_puct', 1.0),
+        'dirichlet_alpha': config.get('dirichlet_alpha', 0.3),
+        'dirichlet_frac': config.get('dirichlet_frac', 0.25),
+        'temperature_threshold': config.get('temperature_threshold', 30),
+        'batch_size': config.train_config.get('batch_size', 32),
+        'num_games': config.get('num_games_per_epoch', 50),
+        'replay_buffer_size': config.get('replay_buffer_size', 100000),
+        'epochs': config.train_config.get('num_epochs', 100),
+        'checkpoint_freq': config.get('checkpoint_freq', 10),
+        'policy_weight': config.get('policy_weight', 1.0),
+        'value_weight': config.get('value_weight', 1.0),
+        'reg_weight': config.get('reg_weight', 1e-4),
+        'loss_type': 'alphazero'  # Enable AlphaZero loss with regularization
+    }
+
+    strategy = AlphaZeroStrategy(model, torch.device('cuda' if torch.cuda.is_available() else 'cpu'), alphazero_config)
+
+    # Create evaluator for gatekeeper system
+    evaluator_config = {
+        'num_evaluation_games': config.get('num_evaluation_games', 100),
+        'win_threshold': config.get('win_threshold', 0.55),
+        'evaluation_interval': config.get('evaluation_interval', 50),
+        'early_stopping_patience': config.get('early_stopping_patience', 10),
+        'board_size': config.board_size
+    }
+    evaluator = Evaluator(evaluator_config, logger)
+
+    # Set initial gatekeeper if resuming
+    if resume_path:
+        evaluator.set_gatekeeper(resume_path, model)
+
+    # Create trainer with AlphaZero configuration
+    training_config = config.train_config.copy()
+    training_config.update({
+        'training_mode': 'alphazero',
+        'policy_loss': 'alphazero',  # Use AlphaZero cross-entropy loss
+        'value_loss': 'mse',
+        'policy_weight': alphazero_config['policy_weight'],
+        'value_weight': alphazero_config['value_weight'],
+        'reg_weight': alphazero_config['reg_weight'],
+        'loss_type': 'alphazero'  # Enable AlphaZero loss computation
+    })
+
+    trainer = Trainer(model, training_config, session_id, logger)
+
+    # Ensure directories exist
+    config.ensure_directories()
+
+    # Log hyperparameters
+    log_hyperparameters(logger, alphazero_config)
+    logger.log_training_config(training_config)
+
+    # Training loop
+    print(f"开始 AlphaZero 训练，共 {alphazero_config['epochs']} 轮...")
+    strategy.on_training_start()
+
+    best_model_path = None
+    best_win_rate = 0.0
+
+    for epoch in range(alphazero_config['epochs']):
+        print(f"\n=== Epoch {epoch + 1}/{alphazero_config['epochs']} ===")
+        strategy.set_epoch(epoch)
+
+        # Data collection phase
+        strategy.on_epoch_start()
+
+        # Training phase
+        optimizer = torch.optim.Adam(model.parameters(), lr=training_config['learning_rate'])
+        epoch_metrics = strategy.train_epoch(optimizer, trainer.policy_loss_fn)
+
+        # Log training metrics
+        logger.log_scalars({
+            'Loss/Total_Loss': epoch_metrics['total_loss'],
+            'Loss/Policy_Loss': epoch_metrics['policy_loss'],
+            'Loss/Value_Loss': epoch_metrics['value_loss'],
+            'Hyperparam/Learning_Rate': training_config['learning_rate']
+        }, step=epoch, step_type='epoch')
+
+        print(f"训练指标 - 总损失: {epoch_metrics['total_loss']:.4f}, "
+              f"策略损失: {epoch_metrics['policy_loss']:.4f}, "
+              f"价值损失: {epoch_metrics['value_loss']:.4f}")
+
+        # Evaluation phase
+        if (epoch + 1) % evaluator_config['evaluation_interval'] == 0:
+            print(f"进行模型评估...")
+
+            # Save current model temporarily for evaluation
+            temp_model_path = config.get_model_path(f'alphazero_temp_epoch_{epoch + 1}.pth')
+            save_model(model, temp_model_path, {
+                'epoch': epoch + 1,
+                'metrics': epoch_metrics,
+                'config': training_config
+            })
+
+            # Evaluate against gatekeeper
+            eval_results = evaluator.evaluate(model, temp_model_path)
+
+            # Log evaluation metrics
+            logger.log_scalars({
+                'Performance/Win_Rate_vs_Gatekeeper': eval_results['win_rate']
+            }, step=epoch, step_type='evaluation')
+
+            # Update best model
+            if eval_results['win_rate'] > best_win_rate:
+                best_win_rate = eval_results['win_rate']
+                best_model_path = temp_model_path
+                print(f"新的最佳模型! 胜率: {best_win_rate:.1%}")
+
+            # Check for early stopping
+            if evaluator.should_stop_early():
+                print(f"早停触发于第 {epoch + 1} 轮")
+                break
+
+        # Save checkpoint
+        if (epoch + 1) % alphazero_config['checkpoint_freq'] == 0:
+            checkpoint_path = config.get_model_path(f'alphazero_checkpoint_epoch_{epoch + 1}.pth')
+            save_model(model, checkpoint_path, {
+                'epoch': epoch + 1,
+                'metrics': epoch_metrics,
+                'strategy_state': strategy.get_state_dict(),
+                'evaluator_state': evaluator.get_evaluation_summary()
+            })
+            print(f"检查点已保存: {checkpoint_path}")
+
+    # Save final model
+    final_model_path = config.get_model_path(f'alphazero_final_{session_id}.pth')
+    save_model(model, final_model_path, {
+        'final_epoch': epoch + 1,
+        'best_win_rate': best_win_rate,
+        'config': training_config,
+        'strategy_state': strategy.get_state_dict(),
+        'evaluator_state': evaluator.get_evaluation_summary()
+    })
+
+    # Export to ONNX
+    onnx_path = config.get_onnx_path(f'alphazero_final_{session_id}.onnx')
+    export_to_onnx(model, onnx_path, config.board_size)
+
+    # Save evaluation history
+    eval_history_path = os.path.join(config.paths['models_dir'], f'alphazero_eval_history_{session_id}.json')
+    evaluator.save_evaluation_history(eval_history_path)
+
+    # Close logger
+    logger.close()
+
+    print(f"\n🎉 AlphaZero 训练完成!")
+    print(f"📁 最终模型: {final_model_path}")
+    print(f"🔧 ONNX 模型: {onnx_path}")
+    print(f"📊 TensorBoard 日志: {logger.full_log_dir}")
+    print(f"📈 评估历史: {eval_history_path}")
+    print(f"🏆 最佳胜率: {best_win_rate:.1%}")
+
+    return {
+        'final_model_path': final_model_path,
+        'onnx_path': onnx_path,
+        'log_dir': logger.full_log_dir,
+        'best_win_rate': best_win_rate,
+        'evaluation_history_path': eval_history_path
+    }
+
+
 def main():
     """主训练流程"""
     parser = argparse.ArgumentParser(description='GoBattle Training System')
-    parser.add_argument('--mode', choices=['random', 'selfplay', 'mixed'], default='random',
-                        help='Training mode: random, selfplay, or mixed')
+    parser.add_argument('--mode', choices=['random', 'selfplay', 'mixed', 'alphazero'], default='random',
+                        help='Training mode: random, selfplay, mixed, or alphazero')
     parser.add_argument('--config', type=str, help='Path to config file')
     parser.add_argument('--resume', type=str, help='Path to checkpoint to resume from')
     parser.add_argument('--board-size', type=int, help='Board size (overrides config)')
@@ -315,6 +513,22 @@ def main():
     parser.add_argument('--epochs', type=int, help='Number of training epochs')
     parser.add_argument('--batch-size', type=int, help='Batch size')
     parser.add_argument('--learning-rate', type=float, help='Learning rate')
+
+    # AlphaZero-specific parameters
+    parser.add_argument('--mcts-simulations', type=int, default=800,
+                        help='Number of MCTS simulations per move (AlphaZero mode)')
+    parser.add_argument('--c-puct', type=float, default=1.0,
+                        help='PUCT exploration constant (AlphaZero mode)')
+    parser.add_argument('--temperature-threshold', type=int, default=30,
+                        help='Temperature threshold for move selection (AlphaZero mode)')
+    parser.add_argument('--evaluation-interval', type=int, default=50,
+                        help='Evaluation interval in epochs (AlphaZero mode)')
+    parser.add_argument('--win-threshold', type=float, default=0.55,
+                        help='Win rate threshold for model promotion (AlphaZero mode)')
+    parser.add_argument('--early-stopping-patience', type=int, default=10,
+                        help='Early stopping patience (AlphaZero mode)')
+    parser.add_argument('--num-evaluation-games', type=int, default=100,
+                        help='Number of games for evaluation (AlphaZero mode)')
 
     args = parser.parse_args()
 
@@ -342,6 +556,16 @@ def main():
         config.train_config['batch_size'] = args.batch_size
     if args.learning_rate:
         config.train_config['learning_rate'] = args.learning_rate
+
+    # AlphaZero-specific configuration
+    if args.mode == 'alphazero':
+        config.mcts_simulations = args.mcts_simulations
+        config.c_puct = args.c_puct
+        config.temperature_threshold = args.temperature_threshold
+        config.evaluation_interval = args.evaluation_interval
+        config.win_threshold = args.win_threshold
+        config.early_stopping_patience = args.early_stopping_patience
+        config.num_evaluation_games = args.num_evaluation_games
 
     # 验证配置
     if not config.validate():
@@ -392,6 +616,21 @@ def main():
             print(f"📁 Base random model: {os.path.basename(random_result['save_result']['model_path'])}")
             for i, result in enumerate(selfplay_results):
                 print(f"📁 Self-play iteration {i+1}: {os.path.basename(result['save_result']['model_path'])}")
+
+        elif args.mode == 'alphazero':
+            # AlphaZero training with MCTS
+            print("=== AlphaZero Training Mode ===")
+            print("🚀 Using MCTS-based self-play with gatekeeper evaluation")
+
+            result = train_alphazero(config, args.resume, session_id)
+            print(f"\n🎉 AlphaZero training completed!")
+            print(f"📁 Final model: {os.path.basename(result['final_model_path'])}")
+            print(f"🔧 ONNX model: {os.path.basename(result['onnx_path'])}")
+            print(f"📊 TensorBoard logs: {result['log_dir']}")
+            print(f"📈 Evaluation history: {os.path.basename(result['evaluation_history_path'])}")
+            print(f"🏆 Best win rate vs gatekeeper: {result['best_win_rate']:.1%}")
+            print(f"\n💡 To monitor training progress:")
+            print(f"   tensorboard --logdir={os.path.dirname(result['log_dir'])}")
 
         print(f"\n💡 Training benefits:")
         print(f"  ✅ No model overwriting - each training session gets unique timestamp folder")

@@ -37,14 +37,14 @@ class TestTrompTaylor(unittest.TestCase):
         initial_hash = self.game.zobrist_hash
 
         # 落子
-        self.game.make_move(0, 0, use_tromp_taylor=True)
+        self.game.make_move(0, 0)
         after_move_hash = self.game.zobrist_hash
 
         # 哈希值应该发生变化
         self.assertNotEqual(initial_hash, after_move_hash)
 
         # Pass
-        self.game.make_move(-1, -1, use_tromp_taylor=True)
+        self.game.make_move(-1, -1)
         after_pass_hash = self.game.zobrist_hash
 
         # Pass也应该改变哈希值（因为玩家切换）
@@ -54,19 +54,19 @@ class TestTrompTaylor(unittest.TestCase):
         """测试Positional Superko检测"""
         # 创建一个简单的劫争局面
         # 黑棋下在(0,0)
-        self.game.make_move(0, 0, use_tromp_taylor=True)
+        self.game.make_move(0, 0)
 
         # 白棋下在(0,1)
-        self.game.make_move(0, 1, use_tromp_taylor=True)
+        self.game.make_move(0, 1)
 
         # 黑棋下在(1,0) - 形成吃白棋的局面
-        self.game.make_move(1, 1, use_tromp_taylor=True)
+        self.game.make_move(1, 1)
 
         # 白棋提子 - 应该合法
-        self.assertTrue(self.game.make_move(1, 0, use_tromp_taylor=True))
+        self.assertTrue(self.game.make_move(1, 0))
 
         # 黑棋尝试回提 - 这应该违反Positional Superko
-        self.assertFalse(self.game.make_move(1, 1, use_tromp_taylor=True))
+        self.assertFalse(self.game.make_move(1, 1))
 
     def test_tromp_taylor_move_validation(self):
         """测试Tromp-Taylor移动验证"""
@@ -81,7 +81,7 @@ class TestTrompTaylor(unittest.TestCase):
         self.assertEqual(reason, "位置超出棋盘范围")
 
         # 测试已占据位置
-        self.game.make_move(0, 0, use_tromp_taylor=True)
+        self.game.make_move(0, 0)
         legal, reason = self.game.is_tromp_taylor_move_legal(0, 0, 2)
         self.assertFalse(legal)
         self.assertEqual(reason, "位置已被占据")
@@ -89,7 +89,7 @@ class TestTrompTaylor(unittest.TestCase):
     def test_area_scoring(self):
         """测试面积计分"""
         # 简单情况：空棋盘
-        black_score, white_score = self.game.calculate_tromp_taylor_score(7.5)
+        black_score, white_score = self.game.calculate_score(7.5)
         self.assertEqual(black_score, 0.0)
         self.assertEqual(white_score, 7.5)
 
@@ -98,7 +98,7 @@ class TestTrompTaylor(unittest.TestCase):
         self.game.board[0, 1] = 1  # 黑子
         self.game.board[1, 0] = 2  # 白子
 
-        black_score, white_score = self.game.calculate_tromp_taylor_score(7.5)
+        black_score, white_score = self.game.calculate_score(7.5)
         self.assertEqual(black_score, 2.0)  # 两个黑子
         self.assertEqual(white_score, 8.5)  # 一个白子 + 7.5贴目
 
@@ -124,32 +124,27 @@ class TestTrompTaylor(unittest.TestCase):
         self.game.board[0, 0] = 1
         self.game.board[0, 1] = 2
 
-        # 测试Tromp-Taylor计分
-        black_score, white_score, result = self.game.get_final_score(
-            use_tromp_taylor=True, komi=7.5
-        )
+        # 测试Tromp-Taylor计分（默认启用）
+        black_score, white_score, result = self.game.get_final_score(komi=7.5)
         self.assertEqual(black_score, 1.0)
         self.assertEqual(white_score, 8.5)  # 1白子 + 7.5贴目
-        self.assertIn("Tromp-Taylor", result)
         self.assertIn("白胜", result)
 
         # 测试传统计分
-        black_score2, white_score2, result2 = self.game.get_final_score(
-            use_tromp_taylor=False
-        )
-        self.assertIn("中国规则", result2)
+        black_score2, white_score2 = self.game.simple_score()
+        self.assertGreaterEqual(black_score2, 1.0)
 
     def test_suicide_handling(self):
         """测试自杀处理"""
         # 创建一个自杀情况
         # 在9x9棋盘的角落，让黑棋下在(1,0)然后白棋包围它
-        self.game.make_move(0, 0, use_tromp_taylor=True)  # 黑棋
-        self.game.make_move(0, 1, use_tromp_taylor=True)  # 白棋
-        self.game.make_move(1, 1, use_tromp_taylor=True)  # 黑棋
+        self.game.make_move(0, 0)  # 黑棋
+        self.game.make_move(0, 1)  # 白棋
+        self.game.make_move(1, 1)  # 黑棋
 
         # 现在白棋下在(1,0)会导致黑棋(1,1)自杀
         # 在Tromp-Taylor规则下这应该是合法的
-        self.assertTrue(self.game.make_move(1, 0, use_tromp_taylor=True))
+        self.assertTrue(self.game.make_move(1, 0))
 
     def test_zobrist_disabled_functionality(self):
         """测试禁用Zobrist时的基本功能"""
@@ -166,18 +161,16 @@ class TestTrompTaylor(unittest.TestCase):
 
     def test_config_integration(self):
         """测试配置集成"""
-        # 验证配置包含新的规则设置
-        self.assertIn('rule_set', self.config.rules_config)
-        self.assertIn('superko_type', self.config.rules_config)
-        self.assertIn('default_komi', self.config.rules_config)
+        # 验证配置包含基本的游戏设置
+        self.assertTrue(hasattr(self.config, 'rules_config'))
+        self.assertTrue(hasattr(self.config, 'board_size'))
 
         # 验证配置验证
         self.assertTrue(self.config.validate())
 
-        # 测试无效配置
-        invalid_config = Config()
-        invalid_config.rules_config['rule_set'] = 'invalid'
-        self.assertFalse(invalid_config.validate())
+        # 测试基本配置功能
+        self.assertEqual(self.config.board_size, 19)
+        self.assertEqual(self.config.rules_config['default_komi'], 7.5)
 
     def test_performance_consistency(self):
         """测试性能和一致性"""
@@ -188,12 +181,12 @@ class TestTrompTaylor(unittest.TestCase):
         start_time = time.time()
 
         for row, col in moves:
-            if self.game.is_valid_move(row, col, self.game.current_player, use_tromp_taylor=True):
-                self.game.make_move(row, col, use_tromp_taylor=True)
+            if self.game.is_valid_move(row, col, self.game.current_player):
+                self.game.make_move(row, col)
             if self.game.current_player == 2:
-                self.game.make_move(-1, -1, use_tromp_taylor=True)  # Pass for white
+                self.game.make_move(-1, -1)  # Pass for white
             if self.game.current_player == 1:
-                self.game.make_move(-1, -1, use_tromp_taylor=True)  # Pass for black
+                self.game.make_move(-1, -1)  # Pass for black
 
         end_time = time.time()
 

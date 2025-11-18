@@ -16,12 +16,13 @@ from typing import Dict, Any, Optional
 from ..model.network import GoModel
 from ..model.utils import save_model_with_versioning, export_to_onnx_with_versioning
 from ..utils.device import DeviceManager
+from ..utils.logger import Logger
 
 
 class Trainer:
     """围棋模型训练器"""
 
-    def __init__(self, model: GoModel, config: Dict[str, Any] = None, session_id: str = None):
+    def __init__(self, model: GoModel, config: Dict[str, Any] = None, session_id: str = None, logger: Optional[Logger] = None):
         """
         初始化训练器
 
@@ -29,6 +30,7 @@ class Trainer:
             model: 要训练的模型
             config: 训练配置
             session_id: 外部传入的会话ID，如果为None则自动生成
+            logger: TensorBoard日志记录器，可选
         """
         self.model = model
         self.config = config or {}
@@ -53,6 +55,9 @@ class Trainer:
         self.device_manager = DeviceManager(use_gpu)
         self.device = self.device_manager.device
 
+        # TensorBoard日志记录器
+        self.logger = logger
+
         # 将模型配置到设备
         self.model = self.device_manager.configure_model(self.model)
 
@@ -76,6 +81,9 @@ class Trainer:
         elif policy_loss_type == 'focal':
             self.policy_loss_fn = self._create_focal_loss()
             print("使用 Focal Loss 作为策略损失函数")
+        elif policy_loss_type == 'alphazero':
+            self.policy_loss_fn = self._create_alphazero_policy_loss()
+            print("使用 AlphaZero Policy Loss (Cross-Entropy) 作为策略损失函数")
         else:
             self.policy_loss_fn = nn.BCEWithLogitsLoss()
             print(f"未知的策略损失类型 {policy_loss_type}，使用默认的 BCEWithLogitsLoss")
@@ -97,7 +105,11 @@ class Trainer:
         # 损失权重
         self.policy_weight = self.config.get('policy_weight', 1.0)
         self.value_weight = self.config.get('value_weight', 1.0)
+        self.reg_weight = self.config.get('reg_weight', 1e-4)  # L2 regularization weight for AlphaZero
         print(f"策略损失权重: {self.policy_weight}, 价值损失权重: {self.value_weight}")
+
+        if self.config.get('loss_type') == 'alphazero':
+            print(f"AlphaZero L2正则化权重: {self.reg_weight}")
 
         # 训练元数据初始化
         self.training_metadata = self._initialize_metadata()
@@ -119,10 +131,27 @@ class Trainer:
 
         return FocalLoss(alpha, gamma)
 
+    def _create_alphazero_policy_loss(self):
+        """创建 AlphaZero 策略损失 (Cross-Entropy)"""
+        class AlphaZeroPolicyLoss(nn.Module):
+            def __init__(self):
+                super().__init__()
+
+            def forward(self, policy_logits, target_policies):
+                # AlphaZero uses cross-entropy: -∑πₐ·log(pₐ)
+                # where πₐ are target probabilities (MCTS visit counts)
+                # and pₐ are model probabilities (softmax of logits)
+                log_probs = torch.log_softmax(policy_logits, dim=1)
+                # Cross-entropy: -∑target * log(prediction)
+                cross_entropy = -(target_policies * log_probs).sum(dim=1)
+                return cross_entropy.mean()
+
+        return AlphaZeroPolicyLoss()
+
     def _compute_loss(self, policy_logits: torch.Tensor, target_policies: torch.Tensor,
                      pred_values: torch.Tensor, target_values: torch.Tensor) -> tuple:
         """
-        计算加权损失
+        计算加权损失 (支持AlphaZero损失)
 
         Args:
             policy_logits: 策略预测
@@ -131,7 +160,7 @@ class Trainer:
             target_values: 价值目标
 
         Returns:
-            policy_loss, value_loss, total_loss
+            policy_loss, value_loss, total_loss (包含AlphaZero的正则化项)
         """
         # 策略损失
         if isinstance(self.policy_loss_fn, nn.KLDivLoss):
@@ -149,8 +178,18 @@ class Trainer:
         else:
             value_loss = self.value_loss_fn(pred_values, target_values)
 
-        # 加权总损失
-        total_loss = self.policy_weight * policy_loss + self.value_weight * value_loss
+        # AlphaZero正则化项: L2正则化
+        reg_loss = 0.0
+        if self.config.get('loss_type') == 'alphazero' and self.reg_weight > 0:
+            l2_reg = torch.tensor(0.0, device=self.device)
+            for param in self.model.parameters():
+                l2_reg += torch.norm(param, p=2)
+            reg_loss = self.reg_weight * l2_reg
+
+        # 加权总损失 (AlphaZero: L(θ) = L_Policy + c₁·L_Value + c₂·L_Reg)
+        total_loss = (self.policy_weight * policy_loss +
+                     self.value_weight * value_loss +
+                     reg_loss)
 
         return policy_loss, value_loss, total_loss
 
@@ -250,6 +289,13 @@ class Trainer:
                               f"Loss: {loss.item():.4f}, Policy Loss: {policy_loss.item():.4f}, "
                               f"Value Loss: {value_loss.item():.4f}")
 
+                        # TensorBoard日志记录
+                        if self.logger:
+                            step = batch_idx + 1
+                            self.logger.log_scalar("Loss/Total_Loss_Batch", loss.item(), step)
+                            self.logger.log_scalar("Loss/Policy_Loss_Batch", policy_loss.item(), step)
+                            self.logger.log_scalar("Loss/Value_Loss_Batch", value_loss.item(), step)
+
                 except RuntimeError as e:
                     print(f"错误: 批次 {batch_idx+1} 训练失败 - {str(e)}")
                     failed_batches += 1
@@ -273,6 +319,14 @@ class Trainer:
         avg_loss = total_loss / num_batches
         avg_policy_loss = total_policy_loss / num_batches
         avg_value_loss = total_value_loss / num_batches
+
+        # TensorBoard日志记录 - 周期级别
+        if self.logger:
+            self.logger.log_scalar("Loss/Total_Loss_Epoch", avg_loss)
+            self.logger.log_scalar("Loss/Policy_Loss_Epoch", avg_policy_loss)
+            self.logger.log_scalar("Loss/Value_Loss_Epoch", avg_value_loss)
+            self.logger.log_scalar("Training/Successful_Batches", num_batches)
+            self.logger.log_scalar("Training/Failed_Batches", failed_batches)
 
         return {
             'loss': avg_loss,
@@ -393,6 +447,12 @@ class Trainer:
 
         for epoch in range(num_epochs):
             print(f"\nEpoch [{epoch+1}/{num_epochs}]")
+
+            # TensorBoard日志记录 - 学习率和超参数
+            if self.logger:
+                current_lr = self.optimizer.param_groups[0]['lr']
+                self.logger.log_scalar("Hyperparam/Learning_Rate", current_lr, epoch + 1)
+                self.logger.log_scalar("Training/Epoch", epoch + 1, epoch + 1)
 
             # 训练
             train_metrics = self.train_epoch(train_loader)
